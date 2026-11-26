@@ -188,6 +188,31 @@ label { font-size: 13.5px; color: #1e293b; }
 .json-box { background: #0b1226; color: #dbeafe; padding: 14px; border-radius: 10px;
   overflow-x: auto; font-size: 12.5px; max-height: 520px; }
 
+/* CPU queue drill */
+.queue-panel { border-top: 4px solid var(--sg); }
+.queue-param-grid { display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px 16px; margin: 12px 0; }
+.queue-param-grid label { display: flex; flex-direction: column; gap: 6px;
+  font-weight: 600; font-size: 13px; }
+.queue-json-label { display: block; margin: 10px 0 6px; font-weight: 600; }
+.queue-textarea { width: 100%; min-height: 150px; font-family: ui-monospace,
+  SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px;
+  border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; resize: vertical; }
+.queue-import-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+  margin-top: 10px; }
+.queue-file { max-width: 320px; }
+.report-box { margin-top: 18px; border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px; background: #fcfdff; }
+.report-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.query-form { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap;
+  margin-top: 14px; padding: 12px; background: #f8fafc;
+  border: 1px solid var(--line); border-radius: 10px; }
+.query-form label { display: flex; flex-direction: column; gap: 5px;
+  font-size: 12.5px; font-weight: 600; }
+.query-form input { width: 150px; }
+.bad-text { color: var(--bad); }
+
 @media (max-width: 720px) {
   .topbar-inner { flex-direction: column; align-items: flex-start; }
   .banner-actions { width: 100%; }

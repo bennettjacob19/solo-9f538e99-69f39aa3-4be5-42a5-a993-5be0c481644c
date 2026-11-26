@@ -9,6 +9,12 @@
 5. 无解或模拟发布失败时**报错并继续使用 SQLite 中已发布的整份配置**；
 6. 网页可查看已装规则、跑整轮回放、并对**任意源和组**试发一帧，显示实际出端口、
    硬件还是 CPU 转发、以及回放的 **CPU 帧总数**。
+7. **回放页「CPU 队列演练」**：选两份已发布配置，填换版拍 / 队列容量 / CPU 每拍帧数，
+   导入 `{到达拍, 源, 组, 帧数}` JSON，演练组播突发在哪一段**溢出丢帧**、
+   **换版前积压在换版后从哪些新端口发出**；凭**报告号 + 端口 + 起止拍（含两端）**
+   查询该口实发帧（按转发拍）、全局溢出丢帧（按到达拍）和止拍出队后的积压。
+   2 万批、拍号与单批帧数到 10¹² 仍按事件/批量计算，查询不重跑、不扫窗外逐批结果，
+   报告落 SQLite，重启/再发布后仍可查。
 
 > 关键硬件约束：一条表项只能指定 **0～2 个出端口**（0 个即硬件丢弃），否则动作只能是
 > “交 CPU”。因此需要发往 **3 个端口**的组无法被单条硬件表项正确编码，必须走 CPU。
@@ -45,8 +51,8 @@ python wsgi.py                 # http://127.0.0.1:8000 （线程模式）
 ### 跑测试与冒烟实测
 
 ```bash
-python -m unittest discover -s tests -v   # 36 个测试
-python scripts/smoke.py http://127.0.0.1:8000   # 零依赖端到端冒烟
+python -m unittest discover -s tests -v   # 53 个测试（含 CPU 队列演练 17 个）
+python scripts/smoke.py http://127.0.0.1:8000   # 零依赖端到端冒烟（含队列演练）
 ```
 
 ---
@@ -197,7 +203,91 @@ replay after switch        : -> rev=#5 v3 cpu_frames=120
 
 ---
 
-## 6. HTTP / JSON API
+## 6. CPU 队列演练：换版、突发丢帧与积压去向
+
+入口：**回放 / 试发** 页中部的「CPU 队列演练」面板（锚点 `/replay#cpu-queue`）。
+
+### 6.1 值班员操作
+
+1. 在表单里选**两份已发布配置**（起点 A、换版后 B；也可选同一版）；
+2. 填三个正整数：**换版拍 K**、**队列容量（帧）**、**CPU 每拍处理帧数**；
+3. 粘贴批次 JSON 或选择 `.json` 文件导入。批次为数组，每项
+   `{"tick": 到达拍, "source": 源IP, "group": 组IP, "frames": 帧数}`
+   （也接受 `arrival_tick/src/g/frame_count` 等常见别名）；
+4. 提交后生成唯一**报告号 #id** 并跳到报告；报告含总量卡片、逐批结果前 50 行；
+5. 在查询条填**端口、起拍、止拍**（两端都计入），得到：
+   - **该口实发帧**，按**转发拍**落窗（硬件=到达拍直发；CPU=实际出队拍）；
+   - **全局溢出丢帧**，按**到达拍**落窗（与端口无关）；
+   - **末拍（止拍）出队后的积压**。
+
+### 6.2 计时与排队语义（与实现一一对应）
+
+- 演练从 A 开始；**第 K 拍开头**切到 B，因此第 K 拍的到达硬件决策与出队监听都用 B；
+- 批次按拍号稳定排序：拍间按时间、**同拍严格保持 JSON 录入顺序**收帧；
+- 到达帧先查**到达拍所属配置**的硬件表：命中端口动作（0～2 口）立即直发并按到达拍计该口；
+  `cpu` 动作或未命中则进一条全局 FIFO 队列；
+- 入队采用**尾丢**：空余 `free = 容量 - 当前队长`，本批接受 `min(n, free)`，
+  其余 `n - accepted` 记为该到达拍的全局溢出丢帧；
+- **每拍收完该拍全部批次后再出队**，每拍最多 `rate` 帧，跨段 FIFO；
+  出队帧按**出队拍所属配置的监听表**解析端口（无监听项即空集丢弃，但仍让出队列）。
+  因此换版前入队的积压，会在换版后按**新**监听表转发到新端口。
+
+### 6.3 大规模为什么不慢、查询为什么不重跑
+
+代码：`app/queue_drill.py`。复杂度只随**批数 B**（目标 2 万）增长：
+
+- 不逐拍循环：相邻到达拍之间的空拍用 `下一到达拍 - 当前拍` 一次跳过；
+- 不逐帧循环：每个相同 `(S,G)` 的 FIFO 段用 `divmod(段长, rate)` 拆成
+  「若干个每拍 `rate` 帧的等速区间 + 一个零头点」，单次 O(1)；
+- 换版拍作为 epoch 边界，跨 K 的段最多被切一次，保证 K 前后端口表不混用；
+- 产出物除逐批结果外，还有一份**压缩查询索引**：到达/接受/丢弃的拍点前缀和，
+  以及每端口 / 出队总量的分段常值速率曲线（差分事件 + 前缀积分）。
+  端口窗口计数 = 两次 `bisect` 的前缀积分相减，积压 = 接受到 T 的前缀 −
+  出队曲线到 T 的积分，均为 **O(log B)**，不重跑演练、不读取/扫描 `detail_json`
+  里的逐批结果（存储层有只读 `index_json` 的投影和进程内 LRU）。
+
+报告写在新表 `queue_drill_reports`（参数/汇总/查询索引/逐批明细各一列 JSON），
+与 `revisions` 通过不可变修订号关联；后续发布会新增修订而不改旧行，重启后表由
+`CREATE TABLE IF NOT EXISTS` 自动补齐并从 `/data/drill.db` 读出原报告。
+报告号只在 `INSERT ... COMMIT` 成功后取自 `lastrowid`；写入异常时接口返回
+`500 write_failed`，响应体不含 `report_id/id`，即**写失败不发报告号**。
+
+### 6.4 HTTP 接口（规范路径 + 常见别名）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/queue-drills` | 建报告；body 含两份修订号（或内联 config）、三个正整数、`batches` |
+| GET | `/api/queue-drills` | 最近报告列表 |
+| GET | `/api/queue-drills/<id>` | 报告元信息与逐批结果 |
+| GET/POST | `/api/queue-drills/<id>/query`、`/api/queue-drills/query` | 窗口查询：`port/start_tick/end_tick`（别名 `start/end`、`report_id`） |
+| POST | `/queue-drills`（`multipart` 可带 `.json` 文件） | 页面表单建报告（PRG 跳 `/replay?report=<id>#cpu-queue`） |
+| GET/POST | `/queue-drills/query` | 表单查询，302 回回放页渲染 |
+
+同时注册了 `/api/queue-drill(s)`、`/api/queue_drill(s)`、`/api/cpu-queue(-drill)(s)`、
+`/api/cpu-drill(s)`、`/api/queue/query|run`、`/api/replay/queue-drill` 等别名，
+并有一个仅对含 queue/cpu/report 特征的未匹配 `/api/...` 生效的兜底分发。
+查询响应同时给出 `port_sent_frames/sent/sent_frames/...`、
+`overflow_dropped_frames/dropped/overflow_drops/...`、
+`backlog_after_end_tick/backlog/queue_backlog/...` 等同值键。
+
+### 6.5 换版时仍有积压的实测样例
+
+两份配置：A 中 `(*,239.77.0.1)→{1,2,3}`，B 中同组 `→{7,8,9}`（三端口组只能走 CPU）；
+`K=3, 容量=10, rate=4`；批次
+`t1: 5 + 8（同拍录入顺序），t2: 3`。手算/接口实测一致：
+
+```text
+t1 收 5 再收 8：队列 5 -> 10（第二批只进 5，尾丢 3），出队 4（旧口 1/2/3 各 4）
+t2 收 3 -> 9，出队 4（1+3，旧口各 +4，累计各 8）；止拍 2 积压=5   ← 换版前夜仍有积压
+t3 换 B，出队 4（2+2，新口 7/8/9 各 4）
+t4 出队最后 1（新口各 +1），排空
+查询：port=1 [0,2] sent=8；port=7 [3,3] sent=4；port=7 [3,4] sent=5
+      全局溢出 [1,1]=3；backlog 止拍 1/2/3/4 = 6/5/1/0
+```
+
+---
+
+## 7. HTTP / JSON API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -209,6 +299,9 @@ replay after switch        : -> rev=#5 v3 cpu_frames=120
 | POST | `/api/replay` | `{}` 用快照自带流量；也可 `{"flows":[...]}` 临时回放 |
 | POST | `/api/send` | `{"source","group","revision_id"?}` 试发一帧 |
 | POST | `/api/evaluate` | 无状态评估任意 listening/rules/flows（含全源审计） |
+| POST | `/api/queue-drills` | CPU 队列演练并落报告（两份已发布配置 + K/容量/速率 + 批次） |
+| GET/POST | `/api/queue-drills/<id>/query`、`/api/queue-drills/query` | 报告号 + 端口 + 起止拍窗口查询（不重跑） |
+| GET | `/api/queue-drills` `/api/queue-drills/<id>` | 报告列表 / 报告与逐批结果 |
 | GET | `/api/revisions` `/api/examples` | 审计列表 / 内置示例 |
 
 状态码约定：成功 `200/201`；输入错误 `400 invalid_input`；
@@ -217,7 +310,7 @@ replay after switch        : -> rev=#5 v3 cpu_frames=120
 
 ---
 
-## 7. 目录结构
+## 8. 目录结构
 
 ```text
 workspace/
@@ -226,16 +319,18 @@ workspace/
 │   ├── netutils.py        # IPv4/组播/端口解析与结构化校验
 │   ├── model.py           # payload 规范化、逐行错误收集
 │   ├── dataplane.py       # 两级匹配、单帧转发、回放统计、全源审计
+│   ├── queue_drill.py     # CPU 队列演练：事件/批量 FIFO 仿真 + 压缩窗口索引
+│   ├── cpu_queue.py       # 同一引擎的备用导入名（re-export）
 │   ├── solver.py          # 分组策略 + 硬件预算 DP
-│   ├── storage.py         # SQLite（revisions / replay_runs）
+│   ├── storage.py         # SQLite（revisions / replay_runs / queue_drill_reports）
 │   ├── publisher.py       # 模拟设备下发（延迟 + 失败注入）
-│   ├── services.py        # 求解/发布事务、快照回放、试发
+│   ├── services.py        # 求解/发布事务、快照回放、队列报告与查询
 │   ├── examples.py        # 四个演示场景 + 种子
-│   ├── routes.py          # 页面与 JSON API
-│   ├── templates/         # Jinja 页面
+│   ├── routes.py          # 页面与 JSON API（含队列演练路由/别名）
+│   ├── templates/         # Jinja 页面（replay.html 内含 CPU 队列演练面板）
 │   └── static/            # style.css / app.js / favicon
-├── scripts/smoke.py       # 零依赖端到端冒烟
-├── tests/                 # 36 个 unittest（数据面/求解器/API/Web/并发）
+├── scripts/smoke.py       # 零依赖端到端冒烟（含队列演练检查）
+├── tests/                 # 53 个 unittest（数据面/求解器/API/Web/并发/队列演练）
 ├── Dockerfile
 ├── compose.yaml
 ├── requirements.txt
@@ -244,30 +339,43 @@ workspace/
 
 ---
 
-## 8. 实测与核对结论
+## 9. 实测与核对结论
 
-- `python -m unittest discover -s tests`：**36/36 通过**，覆盖
-  两级匹配优先级、未命中/CPU 动作、端口集合完全一致、错误规则识别、
-  三/四端口组、DP 上限不可行、0 端口丢弃项、全源审计、
-  API 全流程、Web 表单、失败回滚、换版并发快照。
-- 用 gunicorn（与镜像同一启动表达式）实际起服务并跑 `scripts/smoke.py`：
-  **14/14 PASS**；全新 SQLite 首启播种 `revision #1`。
+- `python3 -m unittest discover -s tests`：**53/53 通过**（原 36 个 +
+  `tests/test_queue_drill.py` 17 个），新增覆盖：手算样例、起止拍含两端、
+  尾丢与同拍顺序、换版后旧积压走新端口、逐拍积压、10¹² 巨型数不逐拍循环、
+  **520 组随机用例与逐帧/逐拍朴素 oracle 完全一致**（300+800 纯 CPU、400 含硬件规则）、
+  API/别名、Web 表单、校验、写失败无报告号、重启可查、2 万批规模与查询耗时。
+- **规模实测（本机 test client + SQLite 临时库）**：20 000 批、拍号间隔到 ~10¹²、
+  每批 10¹² 帧，`rate=1, capacity=10¹⁸`（排空拍到 2×10¹⁶）建报告+落库约 **0.7 s**；
+  窗口查询首次约百毫秒级（主要是解析 7.6 MB 索引 JSON），之后走进程内索引缓存，
+  50 次查询合计 < 3 s；正确性不变量（到达=入队=转发=2×10¹⁶、最终积压 0）通过。
+- 用与镜像相同的启动表达式 `gunicorn -w 1 --threads 8 -b 0.0.0.0:8000 wsgi:app`
+  （本机实跑端口 8765）启动真实服务，`scripts/smoke.py` **23/23 PASS**，其中包括
+  队列演练的旧口 8 帧、换版拍新口 4 帧、止拍 2 积压 5、排空积压 0、到达拍溢出 3、
+  以及 10¹² 拍/帧精确查询；`curl` 核对 `/replay?report=1` 服务端渲染 200 且默认窗口卡片正常。
 - 已用真实 HTTP 调用核对：三端口任意源试发走 CPU 且端口恰为 `[1,2,3]`；
   种子回放 CPU 总数 300；无解 409 与发布失败 502 后活动版本均不变；
   换版窗口内回放继续使用旧整份快照。
-- `compose.yaml` 已通过 YAML 解析与字段核对，healthcheck 命令在运行中的服务上实测 rc=0。
+- `compose.yaml` 已通过 YAML 解析与字段核对（端口 `${WEB_PORT:-8000}:8000`、
+  命名卷 `drill-data:/data`、healthcheck、单 worker 多线程启动）；新表对旧库
+  `CREATE TABLE IF NOT EXISTS` 自动补齐，Dockerfile `COPY app ./app` 已含新模块。
 - `git status` 中初始提交为空归档，以上均为本次新增/改动，可用 `git diff`/`git status` 核对。
 
 ### 余项 / 边界（如实说明）
 
 1. **本沙箱内没有 docker / podman CLI 与守护进程**，因此
-   `docker compose up --build` 没能在这里真正执行；Dockerfile 基于官方
-   `python:3.12-slim`、依赖仅 Flask/gunicorn，启动命令与 healthcheck 已用等价的
-   本地 gunicorn 进程实测。镜像构建与 compose 拉起建议在有 Docker 的环境最终确认一次。
-2. “发布到交换机”是**模拟动作**（延迟 + 显式/随机失败注入），没有对接真实
+   `docker compose up --build` 没能在这里真正执行；已用同一 gunicorn 启动表达式
+   在本机起真实 HTTP 服务并跑通扩展后的冒烟，compose/YAML 与 healthcheck 做了静态核对。
+   镜像构建与 compose 拉起建议在有 Docker 的环境最终确认一次。
+2. “发布到交换机”仍是**模拟动作**（延迟 + 显式/随机失败注入），没有对接真实
    gNMI/NETCONF/SDK；对接时只需替换 `app/publisher.py:Publisher.push`，
    并把“成功后再写 published”的事务边界后移到设备确认之后。
-3. 端口以字符串标识（`1` 与 `Eth1` 视为不同端口），未建模 VLAN/隧道/成员口层级；
-   未做鉴权与多值班员权限——定位是**本地演练页**，不要直接暴露到生产网络。
-4. DP 规模按演练数据量设计（输入上限 500 行）；若未来单组精确源/流数量很大，
+3. CPU 队列建模为**全局单 FIFO**（需求所述“交 CPU 的帧先进先出”），未建模多 CPU 核/
+   多队列/优先级/时延抖动；容量按帧计，不按字节。端口以字符串标识，未建模
+   VLAN/隧道/成员口层级；未做鉴权与多值班员权限——定位是**本地演练页**。
+4. 批次 JSON 校验域：到达拍/换版拍 ≤ 10¹²、单批帧数 ≤ 10¹²、容量/速率/查询拍 ≤ 10¹⁸，
+   批数未设硬上限（设计目标 2 万批，已实测）；若未来单报告端口/批次远超此规模，
+   可把每端口曲线从 JSON 再下沉为 SQL 区间表以降低首查解析成本。
+5. DP 规模按演练数据量设计（输入上限 500 行）；若未来单组精确源/流数量很大，
    可把“top-k + DP”进一步换成按组的背包或增量求解。

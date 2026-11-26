@@ -15,6 +15,11 @@ import threading
 from .dataplane import audit_all_sources, simulate_replay
 from .model import normalize_drill_payload
 from .publisher import PublishError, Publisher
+from .queue_drill import (
+    normalize_queue_request,
+    query_report_index,
+    simulate_queue_drill,
+)
 from .solver import solve
 from .storage import Storage, utcnow_iso
 
@@ -270,3 +275,141 @@ class DrillService:
             "limits": normalized["limits"],
             "within": within,
         }
+
+    # ---------------- CPU queue drill reports ----------------
+
+    def create_queue_report(self, raw_payload: dict) -> dict:
+        """Validate, simulate and atomically persist a queue drill report.
+
+        ValidationError propagates for HTTP 400.  Storage errors propagate so
+        the route can answer 500 *without* a report number: the number only
+        exists after a successful commit.
+        """
+        params = normalize_queue_request(raw_payload)
+
+        cfg_a, rev_a = self._queue_config(
+            params["revision_id_a"], params["config_a"], which="第一份")
+        cfg_b, rev_b = self._queue_config(
+            params["revision_id_b"], params["config_b"], which="第二份")
+        if isinstance(cfg_a, dict) and cfg_a.get("__error__"):
+            return {"ok": False, "code": "invalid_input",
+                    "message": cfg_a["__error__"]}
+        if isinstance(cfg_b, dict) and cfg_b.get("__error__"):
+            return {"ok": False, "code": "invalid_input",
+                    "message": cfg_b["__error__"]}
+
+        result = simulate_queue_drill(
+            batches=params["batches"],
+            cfg_a=cfg_a, cfg_b=cfg_b,
+            switch_tick=params["switch_tick"],
+            queue_capacity=params["queue_capacity"],
+            cpu_rate=params["cpu_rate"],
+        )
+        totals = result["totals"]
+
+        stored_params = {
+            "revision_id_a": rev_a["id"] if rev_a else None,
+            "revision_id_b": rev_b["id"] if rev_b else None,
+            "version_a": rev_a["version_no"] if rev_a else None,
+            "version_b": rev_b["version_no"] if rev_b else None,
+            "switch_tick": params["switch_tick"],
+            "queue_capacity": params["queue_capacity"],
+            "cpu_rate": params["cpu_rate"],
+            "batch_count": len(params["batches"]),
+            "config_a_inline": rev_a is None,
+            "config_b_inline": rev_b is None,
+        }
+        detail = {
+            "params": stored_params,
+            "outcomes": result["outcomes"],
+        }
+
+        # The report id is obtained only from the successful insert/commit.
+        report_id = self.storage.insert_queue_drill_report(
+            params=stored_params,
+            summary=totals,
+            query_index=result["query_index"],
+            detail=detail,
+        )
+        return {
+            "ok": True,
+            "code": "report_created",
+            "report_id": report_id,
+            "id": report_id,
+            "report_no": report_id,
+            "reportId": report_id,
+            "params": stored_params,
+            "summary": totals,
+            # Flat aliases used by varied API callers.
+            "batch_count": totals["batches"],
+            "arrived_frames": totals["arrived_frames"],
+            "hardware_frames": totals["hardware_frames"],
+            "cpu_punted_frames": totals["cpu_punted_frames"],
+            "accepted_frames": totals["accepted_frames"],
+            "overflow_frames": totals["overflow_frames"],
+            "served_frames": totals["served_frames"],
+            "peak_backlog": totals["peak_backlog"],
+            "final_backlog": totals["final_backlog"],
+            "end_backlog": totals["final_backlog"],
+            "drain_tick": totals["drain_tick"],
+        }
+
+    def _queue_config(self, revision_id, inline, *, which: str):
+        if inline is not None:
+            if not isinstance(inline, dict):
+                return {"__error__": f"{which}配置必须是 JSON 对象"}, None
+            return inline, None
+        if revision_id is None:
+            return {"__error__": f"请选择{which}已发布配置（或内联 config）"}, None
+        snapshot, rev = self.snapshot_for(revision_id)
+        if snapshot is None:
+            return {"__error__": (
+                f"{which}配置修订 #{revision_id} 不存在或不是已发布版本")}, None
+        return snapshot, rev
+
+    def get_queue_report(self, report_id: int) -> dict | None:
+        return self.storage.get_queue_drill_report(report_id)
+
+    def query_queue_report(self, report_id: int, port: str | None = None,
+                           start_tick: int = 0, end_tick: int | None = None,
+                           **_extra) -> dict:
+        try:
+            report_id = int(report_id)
+            start_tick = int(start_tick)
+            end_tick = int(end_tick if end_tick is not None else start_tick)
+        except (TypeError, ValueError):
+            return {"ok": False, "code": "invalid_input",
+                    "message": "report_id/起止拍必须是整数"}
+        meta = self.storage.get_queue_report_meta(report_id)
+        if meta is None:
+            return {"ok": False, "code": "not_found",
+                    "message": f"没有报告号 #{report_id} 的 CPU 队列演练报告"}
+        # Compact precomputed projection only; no rerun, no batch scan.
+        index = self.storage.get_queue_query_index(report_id)
+        answer = query_report_index(
+            index, port=port,
+            start_tick=start_tick, end_tick=end_tick)
+        return {
+            "ok": True,
+            "report_id": report_id,
+            "id": report_id,
+            "reportId": report_id,
+            "report_no": report_id,
+            "report": {
+                "id": meta["id"],
+                "created_at": meta["created_at"],
+                "params": meta["params"],
+                "summary": meta["summary"],
+            },
+            "result": answer,
+            "data": answer,
+            **answer,
+        }
+
+    # Naming aliases for callers/tests using the "cpu queue" vocabulary.
+    create_cpu_queue_report = create_queue_report
+    run_cpu_queue_drill = create_queue_report
+    create_queue_drill_report = create_queue_report
+    get_queue_drill_report_by_id = get_queue_report
+    query_cpu_queue_report = query_queue_report
+    query_queue_drill_report = query_queue_report

@@ -119,12 +119,226 @@
   {% endif %}
 </section>
 
+<section class="panel queue-panel" id="cpu-queue">
+  <div class="panel-head">
+    <h2>CPU 队列演练：换版拍 / 组播突发丢帧段 / 积压去向</h2>
+  </div>
+  <p class="muted small">
+    选两份<b>已发布配置</b>：演练从第一份开始，在<b>换版拍开头</b>切到第二份。
+    同拍按 JSON 录入顺序收帧；硬件帧按<b>到达拍</b>的规则直发，交 CPU 的帧 FIFO 排队、
+    队列满时丢新到的帧。每拍收完再出队，CPU 按<b>出队拍</b>的监听表转发
+    （换版前的积压可能从换版后的新端口发出）。支持 2 万批、拍号与单批帧数到 10¹²，
+    演练按事件/批量计算，不随拍号跨度或帧数线性变慢。
+  </p>
+
+  {% if not revisions or revisions|length < 1 %}
+    <p class="badge bad">SQLite 中还没有已发布配置，请先到「演练提交」发布至少一份配置（最好两份）。</p>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('web.queue_drill_create_form') }}"
+        enctype="multipart/form-data" class="queue-create-form">
+    <div class="queue-param-grid">
+      <label>第一份配置（起点）
+        <select name="rev_a" required>
+          <option value="">请选择已发布版本…</option>
+          {% for r in revisions %}
+          <option value="{{ r.id }}" {{ 'selected' if queue_create_form.rev_a|string == r.id|string else '' }}>
+            v{{ r.version_no }} · 修订 #{{ r.id }} · {{ r.created_at }}
+          </option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>第二份配置（换版后）
+        <select name="rev_b" required>
+          <option value="">请选择已发布版本…</option>
+          {% for r in revisions %}
+          <option value="{{ r.id }}" {{ 'selected' if queue_create_form.rev_b|string == r.id|string else '' }}>
+            v{{ r.version_no }} · 修订 #{{ r.id }} · {{ r.created_at }}
+          </option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>换版拍 K（正整数）
+        <input name="switch_tick" inputmode="numeric" min="1"
+               value="{{ queue_create_form.switch_tick }}" placeholder="如 5" required>
+      </label>
+      <label>队列容量（帧，正整数）
+        <input name="queue_capacity" inputmode="numeric" min="1"
+               value="{{ queue_create_form.queue_capacity }}" placeholder="如 1000" required>
+      </label>
+      <label>CPU 每拍处理帧数（正整数）
+        <input name="cpu_rate" inputmode="numeric" min="1"
+               value="{{ queue_create_form.cpu_rate }}" placeholder="如 100" required>
+      </label>
+    </div>
+
+    <label class="queue-json-label">
+      批次 JSON：数组，每项含 <code>tick/到达拍</code>、<code>source/源</code>、
+      <code>group/组</code>、<code>frames/帧数</code>
+    </label>
+    <textarea name="batches_text" class="queue-textarea" spellcheck="false"
+              placeholder='[{"tick": 1, "source": "10.0.0.21", "group": "239.10.2.2", "frames": 300}]'>{{ queue_create_form.batches_text }}</textarea>
+
+    <div class="queue-import-row">
+      <input type="file" name="batches_file" accept=".json,application/json,text/plain"
+             class="queue-file">
+      <button type="button" class="btn tiny" id="queue-sample-btn">填入示例批次</button>
+      <button type="submit" class="btn primary">▶ 开始队列演练并生成报告号</button>
+      <span class="small muted">也可直接选择 .json 文件导入；选了文件时以文件为准。</span>
+    </div>
+  </form>
+
+  {% if queue_create_error %}
+    <div class="error-panel" style="margin-top:12px">
+      <h3>{{ queue_create_error }}</h3>
+      {% if queue_create_issues %}
+      <ul class="issue-list">
+        {% for iss in queue_create_issues %}
+          <li>{% if iss.scope %}[{{ iss.scope }}{% if iss.row %} 第{{ iss.row }}行{% endif %}{% if iss.field %} · {{ iss.field }}{% endif %}] {% endif %}{{ iss.message }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {% if queue_report %}
+    {% set qp = queue_report.params %}
+    {% set qs = queue_report.summary %}
+    <div class="report-box" id="queue-report-{{ queue_report.id }}">
+      <div class="report-head">
+        <h3 style="margin:0">报告号 #{{ queue_report.id }}</h3>
+        <span class="small muted">{{ queue_report.created_at }}</span>
+        <span class="badge sg">A 修订 #{{ qp.revision_id_a }}{% if qp.version_a %} · v{{ qp.version_a }}{% endif %}</span>
+        <span class="muted">→ 换版拍 {{ qp.switch_tick }} →</span>
+        <span class="badge star">B 修订 #{{ qp.revision_id_b }}{% if qp.version_b %} · v{{ qp.version_b }}{% endif %}</span>
+        <span class="badge cpu">容量 {{ qp.queue_capacity }}</span>
+        <span class="badge hw">{{ qp.cpu_rate }} 帧/拍</span>
+      </div>
+
+      <div class="summary-cards">
+        <div class="card"><span>到达总帧</span><b>{{ qs.arrived_frames }}</b></div>
+        <div class="card hw"><span>硬件直发帧</span><b>{{ qs.hardware_frames }}</b></div>
+        <div class="card cpu"><span>交 CPU / 入队帧</span><b>{{ qs.cpu_punted_frames }} / {{ qs.accepted_frames }}</b></div>
+        <div class="card bad"><span>溢出丢帧（到达拍）</span><b>{{ qs.overflow_frames }}</b></div>
+        <div class="card"><span>CPU 已转发帧</span><b>{{ qs.served_frames }}</b></div>
+        <div class="card cpu"><span>峰值积压</span><b>{{ qs.peak_backlog }}</b></div>
+        <div class="card ok"><span>最终积压 / 排空拍</span>
+          <b style="font-size:17px">{{ qs.final_backlog }} / {{ qs.drain_tick if qs.drain_tick is not none else '—' }}</b>
+        </div>
+      </div>
+
+      <form method="get" action="{{ url_for('web.replay_page') }}#cpu-queue-query"
+            class="query-form" id="cpu-queue-query">
+        <input type="hidden" name="report" value="{{ queue_report.id }}">
+        <label>报告号
+          <input value="#{{ queue_report.id }}" disabled style="width:110px">
+        </label>
+        <label>端口
+          <input name="qport" value="{{ queue_form.port }}" placeholder="如 1" style="width:120px">
+        </label>
+        <label>起拍（含）
+          <input name="start" value="{{ queue_form.start }}" inputmode="numeric" style="width:140px">
+        </label>
+        <label>止拍（含，末拍）
+          <input name="end" value="{{ queue_form.end }}" inputmode="numeric" style="width:140px">
+        </label>
+        <button type="submit" class="btn primary">按报告查询</button>
+        <a class="btn ghost" href="{{ url_for('web.replay_page', report=queue_report.id) }}#cpu-queue">清空窗口</a>
+      </form>
+      <p class="small muted" style="margin:6px 0 0">
+        两端都计入。该口实发帧按<b>转发拍</b>统计（硬件到达即发、CPU 按出队拍）；
+        全局溢出丢帧按<b>到达拍</b>统计，与端口无关；积压为<b>止拍当拍收完并出队后</b>的队列长度。
+        查询只读报告内的压缩索引，不重跑演练，也不扫描窗外的逐批结果。
+      </p>
+
+      {% if queue_query_error %}
+        <p class="badge bad" style="margin-top:10px">{{ queue_query_error }}</p>
+      {% endif %}
+
+      {% if queue_query and queue_query.ok %}
+      <div class="summary-cards">
+        <div class="card hw"><span>端口 {{ queue_query.port or '（未指定）' }} 实发帧 · 转发拍 [{{ queue_query.start_tick }}, {{ queue_query.end_tick }}]</span>
+          <b>{{ queue_query.port_sent_frames if queue_query.port_sent_frames is not none else '—' }}</b></div>
+        <div class="card bad"><span>全局溢出丢帧 · 到达拍窗口</span><b>{{ queue_query.overflow_dropped_frames }}</b></div>
+        <div class="card cpu"><span>末拍 #{{ queue_query.end_tick }} 出队后积压</span><b>{{ queue_query.backlog_after_end_tick }}</b></div>
+        <div class="card"><span>窗内 CPU 出队帧（任意口）</span><b>{{ queue_query.served_frames_window }}</b></div>
+      </div>
+
+      {% if queue_query.ports_in_window %}
+      <table class="data-table">
+        <thead><tr><th>窗口内有实发的端口</th><th>实发帧（转发拍计入本窗）</th></tr></thead>
+        <tbody>
+        {% for p, n in queue_query.ports_in_window|dictsort %}
+          <tr class="{{ 'active-row' if queue_query.port == p else '' }}">
+            <td><span class="chip port">{{ p }}</span></td><td><b>{{ n }}</b></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+      {% endif %}
+
+      {% set outcomes = queue_report.detail.outcomes if queue_report.detail else [] %}
+      {% if outcomes %}
+      <h3 class="section-title">逐批结果（前 50 批，共 {{ outcomes|length }} 批；查询不依赖此表）</h3>
+      <div style="overflow-x:auto; max-height:420px">
+      <table class="data-table">
+        <thead><tr><th>#</th><th>到达拍</th><th>源</th><th>组</th><th>帧数</th>
+          <th>路径</th><th>接收/入队</th><th>溢出丢帧</th><th>硬件出口</th></tr></thead>
+        <tbody>
+        {% for o in outcomes[:50] %}
+          <tr>
+            <td>{{ o.order }}</td><td>{{ o.tick }}</td>
+            <td><code>{{ o.source }}</code></td><td><code>{{ o.group }}</code></td>
+            <td>{{ o.frames }}</td>
+            <td>{% if o.via == 'hardware' %}<span class="badge hw">硬件直发</span>
+                {% else %}<span class="badge cpu">CPU · {{ o.cpu_reason }}</span>{% endif %}</td>
+            <td>{{ o.accepted if o.via == 'cpu' else '—' }}</td>
+            <td>{% if o.dropped %}<b class="badge bad">{{ o.dropped }}</b>{% else %}0{% endif %}</td>
+            <td>{% if o.egress_ports %}{{ port_chips(o.egress_ports) }}{% else %}—{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+      {% endif %}
+    </div>
+  {% endif %}
+</section>
+
+{% if queue_reports %}
+<section class="panel">
+  <h2>最近 CPU 队列演练报告</h2>
+  <table class="data-table">
+    <thead><tr>
+      <th>报告号</th><th>时间</th><th>A→B 修订</th><th>换版拍</th>
+      <th>批数</th><th>到达帧</th><th>溢出丢帧</th><th>排空拍</th><th></th>
+    </tr></thead>
+    <tbody>
+    {% for q in queue_reports %}
+      <tr class="{{ 'active-row' if queue_report and queue_report.id == q.id else '' }}">
+        <td><b>#{{ q.id }}</b></td>
+        <td class="small">{{ q.created_at }}</td>
+        <td>#{{ q.rev_a }} → #{{ q.rev_b }}</td>
+        <td>{{ q.switch_tick }}</td>
+        <td>{{ q.batch_count }}</td>
+        <td>{{ q.arrived_frames }}</td>
+        <td>{% if q.overflow_frames %}<b class="bad-text">{{ q.overflow_frames }}</b>{% else %}0{% endif %}</td>
+        <td>{{ q.drain_tick if q.drain_tick is not none else '—' }}</td>
+        <td><a class="btn tiny ghost"
+               href="{{ url_for('web.replay_page', report=q.id) }}#cpu-queue">打开 / 查询</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
 {% if recent_runs %}
 <section class="panel">
   <h2>最近回放记录</h2>
   <table class="data-table">
     <thead><tr><th>#</th><th>时间</th><th>配置修订</th><th>总帧</th><th>硬件帧</th><th>CPU 帧总数</th><th>核对</th><th></th></tr></thead>
-    <tbody>
     {% for r in recent_runs %}
       <tr>
         <td>{{ r.id }}</td><td class="small">{{ r.created_at }}</td>
@@ -139,4 +353,38 @@
   </table>
 </section>
 {% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  "use strict";
+  var SAMPLE = [
+    {"tick": 1, "source": "10.0.0.11", "group": "239.10.2.2", "frames": 6},
+    {"tick": 1, "source": "10.0.0.21", "group": "239.10.2.2", "frames": 6},
+    {"tick": 2, "source": "10.0.0.31", "group": "239.10.2.2", "frames": 20},
+    {"tick": 6, "source": "10.0.0.41", "group": "239.10.2.2", "frames": 4}
+  ];
+  var btn = document.getElementById("queue-sample-btn");
+  if (btn) {
+    btn.addEventListener("click", function () {
+      var ta = document.querySelector(".queue-textarea");
+      if (ta) ta.value = JSON.stringify(SAMPLE, null, 2);
+    });
+  }
+  var file = document.querySelector(".queue-file");
+  if (file) {
+    file.addEventListener("change", function () {
+      var f = file.files && file.files[0];
+      if (!f) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        var ta = document.querySelector(".queue-textarea");
+        if (ta) ta.value = String(reader.result || "");
+      };
+      reader.readAsText(f, "utf-8");
+    });
+  }
+})();
+</script>
 {% endblock %}

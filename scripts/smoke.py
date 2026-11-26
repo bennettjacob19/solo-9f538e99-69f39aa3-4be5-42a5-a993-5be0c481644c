@@ -141,6 +141,56 @@ def main():
     check("(10.1.1.2,239.1.1.1) 为重端口例外 -> cpu 动作",
           rules.get(("10.1.1.2", "239.1.1.1"), {}).get("action") == "cpu")
 
+    # 6) CPU queue drill: switch with a backlog, tail drops, window query.
+    qA = active_id  # THREE_PORTS: (*,239.20.0.1) -> 1,2,3, all-CPU group
+    # Second config changes the same group's CPU destination ports to 7,8,9.
+    st, pubB2 = call("POST", "/api/drills", {
+        "listening": [{"source": None, "group": "239.20.0.1",
+                       "ports": ["7", "8", "9"]}],
+        "traffic": [], "limits": {"hw": 8, "cpu": 10**15}})
+    qB2 = pubB2.get("revision_id")
+    check("队列演练第二份配置可发布", st == 201 and qB2)
+
+    st, qr = call("POST", "/api/queue-drills", {
+        "revision_id_a": qA, "revision_id_b": qB2,
+        "switch_tick": 3, "queue_capacity": 10, "cpu_rate": 4,
+        "batches": [
+            {"tick": 1, "source": "10.0.0.11", "group": "239.20.0.1", "frames": 5},
+            {"tick": 1, "source": "10.0.0.21", "group": "239.20.0.1", "frames": 8},
+            {"tick": 2, "source": "10.0.0.31", "group": "239.20.0.1", "frames": 3}]})
+    rid = qr.get("report_id")
+    check("队列演练报告已生成报告号", st == 201 and isinstance(rid, int),
+          f"report_id={rid}")
+    check("队列演练: 尾部溢出 3 帧", qr.get("overflow_frames") == 3,
+          str(qr.get("overflow_frames")))
+
+    def qquery(port, s, e):
+        return call("GET", f"/api/queue-drills/{rid}/query"
+                           f"?port={port}&start_tick={s}&end_tick={e}")[1]
+
+    check("换版前旧端口实发 8 帧", qquery(1, 0, 2).get("sent") == 8)
+    check("换版拍旧积压从新端口 7 发出 4 帧",
+          qquery(7, 3, 3).get("sent") == 4)
+    check("止拍 2（换版前夜）出队后积压=5",
+          qquery(1, 0, 2).get("backlog") == 5)
+    check("止拍 4 完全排空积压=0",
+          qquery(7, 3, 4).get("backlog") == 0)
+    check("溢出按到达拍计入 [1,1] =3",
+          qquery(1, 1, 1).get("dropped") == 3)
+
+    # Huge tick/count values must be accepted and answered exactly.
+    st, big = call("POST", "/api/queue-drills", {
+        "revision_id_a": qA, "revision_id_b": qA,
+        "switch_tick": 5 * 10**11, "queue_capacity": 10**18, "cpu_rate": 10**12,
+        "batches": [{"tick": 10**12, "source": "10.0.0.9",
+                     "group": "239.20.0.1", "frames": 10**12}]})
+    brid = big.get("report_id")
+    _, bq = call(
+        "GET", f"/api/queue-drills/{brid}/query"
+               f"?port=1&start_tick=1000000000000&end_tick=1000000000000")
+    check("1e12 拍/帧数批量结果精确", st == 201 and bq.get("sent") == 10**12,
+          str(bq.get("sent")))
+
     print()
     if failures:
         print(f"SMOKE FAILED: {len(failures)} check(s): {failures}")

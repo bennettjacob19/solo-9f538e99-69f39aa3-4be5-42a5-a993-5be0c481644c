@@ -45,6 +45,30 @@ CREATE TABLE IF NOT EXISTS replay_runs (
     detail_json    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_replay_runs_rev ON replay_runs(revision_id, id);
+
+CREATE TABLE IF NOT EXISTS queue_drill_reports (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at        TEXT NOT NULL,
+    rev_a             INTEGER,
+    rev_b             INTEGER,
+    switch_tick       INTEGER NOT NULL,
+    queue_capacity    INTEGER NOT NULL,
+    cpu_rate          INTEGER NOT NULL,
+    batch_count       INTEGER NOT NULL DEFAULT 0,
+    arrived_frames    INTEGER NOT NULL DEFAULT 0,
+    hardware_frames   INTEGER NOT NULL DEFAULT 0,
+    overflow_frames   INTEGER NOT NULL DEFAULT 0,
+    accepted_frames   INTEGER NOT NULL DEFAULT 0,
+    served_frames     INTEGER NOT NULL DEFAULT 0,
+    peak_backlog      INTEGER NOT NULL DEFAULT 0,
+    drain_tick        INTEGER,
+    params_json       TEXT NOT NULL,
+    summary_json      TEXT NOT NULL,
+    index_json        TEXT NOT NULL,
+    detail_json       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_queue_reports_created
+    ON queue_drill_reports(created_at);
 """
 
 
@@ -59,6 +83,7 @@ class Storage:
             parent = os.path.dirname(os.path.abspath(db_path))
             os.makedirs(parent, exist_ok=True)
         self._lock = threading.RLock()
+        self._index_cache: dict[int, dict] = {}
         self._conn = sqlite3.connect(
             db_path, timeout=15, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -171,3 +196,112 @@ class Storage:
                 "FROM replay_runs ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---------------- CPU queue drill reports ----------------
+
+    def insert_queue_drill_report(self, *, params: dict, summary: dict,
+                                  query_index: dict, detail: dict) -> int:
+        """Atomically persist one report; return its new report number.
+
+        The id is only observable after commit, so a failed write can never
+        hand a caller a usable report number.
+        """
+        totals = summary or {}
+        with self._lock:
+            cur = self._conn.execute(
+                """INSERT INTO queue_drill_reports
+                   (created_at, rev_a, rev_b, switch_tick, queue_capacity,
+                    cpu_rate, batch_count, arrived_frames, hardware_frames,
+                    overflow_frames, accepted_frames, served_frames,
+                    peak_backlog, drain_tick,
+                    params_json, summary_json, index_json, detail_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (utcnow_iso(),
+                 params.get("revision_id_a"), params.get("revision_id_b"),
+                 params.get("switch_tick"), params.get("queue_capacity"),
+                 params.get("cpu_rate"), params.get("batch_count", 0),
+                 totals.get("arrived_frames", 0),
+                 totals.get("hardware_frames", 0),
+                 totals.get("overflow_frames", 0),
+                 totals.get("accepted_frames", 0),
+                 totals.get("served_frames", 0),
+                 totals.get("peak_backlog", 0),
+                 totals.get("drain_tick"),
+                 json.dumps(params, ensure_ascii=False),
+                 json.dumps(summary, ensure_ascii=False),
+                 json.dumps(query_index, ensure_ascii=False),
+                 json.dumps(detail, ensure_ascii=False)),
+            )
+            report_id = int(cur.lastrowid)
+            self._conn.commit()
+            return report_id
+
+    def get_queue_drill_report(self, report_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM queue_drill_reports WHERE id = ?",
+                (report_id,),
+            ).fetchone()
+        return self._row_to_queue_report(row) if row else None
+
+    def get_queue_query_index(self, report_id: int) -> dict | None:
+        """Load only the compact query projection.
+
+        The per-batch detail_json is deliberately not read here: tick-window
+        queries never scan raw batch results.  Parsed indexes are cached
+        in-process (report rows are immutable once committed).
+        """
+        cache = self._index_cache
+        cached = cache.get(report_id)
+        if cached is not None:
+            return cached
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, index_json FROM queue_drill_reports WHERE id = ?",
+                (report_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        index = json.loads(row["index_json"])
+        if len(cache) >= 64:
+            cache.pop(next(iter(cache)))
+        cache[report_id] = index
+        return index
+
+    def get_queue_report_meta(self, report_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, created_at, rev_a, rev_b, switch_tick, "
+                "queue_capacity, cpu_rate, batch_count, arrived_frames, "
+                "hardware_frames, overflow_frames, accepted_frames, "
+                "served_frames, peak_backlog, drain_tick, "
+                "params_json, summary_json "
+                "FROM queue_drill_reports WHERE id = ?",
+                (report_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["params"] = json.loads(item.pop("params_json"))
+        item["summary"] = json.loads(item.pop("summary_json"))
+        return item
+
+    def list_queue_drill_reports(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, created_at, rev_a, rev_b, switch_tick, "
+                "queue_capacity, cpu_rate, batch_count, arrived_frames, "
+                "hardware_frames, overflow_frames, accepted_frames, "
+                "served_frames, peak_backlog, drain_tick "
+                "FROM queue_drill_reports ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_queue_report(row: sqlite3.Row) -> dict:
+        item = dict(row)
+        for col in ("params_json", "summary_json", "index_json",
+                    "detail_json"):
+            item[col[:-5]] = json.loads(item.pop(col))
+        return item

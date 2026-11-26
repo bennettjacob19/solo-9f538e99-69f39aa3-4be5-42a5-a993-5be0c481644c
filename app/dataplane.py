@@ -201,3 +201,22 @@ def _unused_source(used: set[str]) -> str:
         addr += 1
     # Extremely unlikely fallback.
     return "192.0.2.254"
+
+
+# Lazy re-exports of the CPU queue engine so callers can import the simulation
+# from either app.dataplane or the canonical app.queue_drill module without an
+# import-time cycle (queue_drill imports matching helpers from this module).
+_QUEUE_LAZY = {
+    "simulate_cpu_queue": "simulate_queue_drill",
+    "simulate_queue_drill": "simulate_queue_drill",
+    "run_queue_drill": "simulate_queue_drill",
+    "query_queue_index": "query_report_index",
+    "query_report_index": "query_report_index",
+}
+
+
+def __getattr__(name: str):
+    if name in _QUEUE_LAZY:
+        from . import queue_drill
+        return getattr(queue_drill, _QUEUE_LAZY[name])
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
